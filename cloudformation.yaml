@@ -1,0 +1,487 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Fleet Analyzer — Temporal serverless workers on Lambda for analyzing
+  Temporal Cloud namespace export files and computing workflow storage costs.
+
+Parameters:
+  TemporalExternalId:
+    Type: String
+    Description: External ID for the Temporal invoke role trust policy (a value you also paste into Temporal Cloud's Worker Integration page).
+    NoEcho: true
+    AllowedPattern: '[a-zA-Z0-9_+=,.@-]*'
+    MinLength: 5
+    MaxLength: 45
+  S3BucketName:
+    Type: String
+    Description: Name of the S3 bucket containing Temporal Cloud namespace export files.
+  TemporalApiKeySecretArn:
+    Type: String
+    Description: ARN of the Secrets Manager secret holding the Temporal Cloud API key.
+Resources:
+  # ── Networking (VPC, subnets, IGW, NAT Gateways) ─────────────────────────────
+
+  VPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: "10.0.0.0/16"
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: fleet-analyzer-vpc
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref VPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # Public subnets — one per AZ, used only by NAT Gateways
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: "10.0.0.0/24"
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: "10.0.1.0/24"
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: "0.0.0.0/0"
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # Elastic IPs for NAT Gateways
+  EIPA:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  EIPB:
+    Type: AWS::EC2::EIP
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      Domain: vpc
+
+  NatGatewayA:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      AllocationId: !GetAtt EIPA.AllocationId
+
+  NatGatewayB:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      AllocationId: !GetAtt EIPB.AllocationId
+
+  # Private subnets — Lambda and Aurora live here
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: "10.0.2.0/24"
+      AvailabilityZone: !Select [0, !GetAZs ""]
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref VPC
+      CidrBlock: "10.0.3.0/24"
+      AvailabilityZone: !Select [1, !GetAZs ""]
+
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PrivateRouteA:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      DestinationCidrBlock: "0.0.0.0/0"
+      NatGatewayId: !Ref NatGatewayA
+
+  PrivateSubnetARouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTableA
+
+  PrivateRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref VPC
+
+  PrivateRouteB:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      DestinationCidrBlock: "0.0.0.0/0"
+      NatGatewayId: !Ref NatGatewayB
+
+  PrivateSubnetBRouteTableAssoc:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTableB
+  # ── DynamoDB Table ──
+  ResultsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: fleet-analyzer-results
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: PK
+          AttributeType: S
+        - AttributeName: SK
+          AttributeType: S
+      KeySchema:
+        - AttributeName: PK
+          KeyType: HASH
+        - AttributeName: SK
+          KeyType: RANGE
+
+  # ── Aurora PostgreSQL (replaces fleet-analyzer-wf / by-day / by-month) ──
+
+  DBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Allow Lambda to reach Aurora on 5432
+      VpcId: !Ref VPC
+
+  LambdaSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Egress-only SG for Lambda allows outbound 5432 to Aurora
+      VpcId: !Ref VPC
+      # HTTPS egress so Lambda can reach AWS APIs (S3, Secrets Manager)
+      # Port 7233 for Temporal Cloud gRPC connections
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: "0.0.0.0/0"
+        - IpProtocol: tcp
+          FromPort: 7233
+          ToPort: 7233
+          CidrIp: "0.0.0.0/0"
+
+  # Cross-references between the two SGs must be standalone resources to avoid
+  # the circular dependency that inline SecurityGroupIngress/Egress rules cause.
+  DBIngressFromLambda:
+    Type: AWS::EC2::SecurityGroupIngress
+    Properties:
+      GroupId: !GetAtt DBSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      SourceSecurityGroupId: !GetAtt LambdaSecurityGroup.GroupId
+      
+  # self-referencing ingress rule so members of DBSecurityGroup can reach other members of DBSecurityGroup on 5432:
+  DBIngressFromSelf:
+      Type: AWS::EC2::SecurityGroupIngress
+      Properties:
+        GroupId: !GetAtt DBSecurityGroup.GroupId
+        IpProtocol: tcp
+        FromPort: 5432
+        ToPort: 5432
+        SourceSecurityGroupId: !GetAtt DBSecurityGroup.GroupId
+  LambdaEgressToDb:
+    Type: AWS::EC2::SecurityGroupEgress
+    Properties:
+      GroupId: !GetAtt LambdaSecurityGroup.GroupId
+      IpProtocol: tcp
+      FromPort: 5432
+      ToPort: 5432
+      DestinationSecurityGroupId: !GetAtt DBSecurityGroup.GroupId
+
+  # Creates the AWSServiceRoleForRDS SLR if it doesn't already exist in this
+  # account. This is idempotent — safe to keep even after first deploy.
+  RDSServiceLinkedRole:
+    Type: AWS::IAM::ServiceLinkedRole
+    Properties:
+      AWSServiceName: rds.amazonaws.com
+
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupDescription: Subnets for fleet-analyzer Aurora cluster
+      SubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+
+  DBCredentialsSecret:
+    Type: AWS::SecretsManager::Secret
+    Properties:
+      Description: Username and auto-generated password for the fleet-analyzer Aurora cluster
+      GenerateSecretString:
+        SecretStringTemplate: '{"username": "fleetanalyzer"}'
+        GenerateStringKey: "password"
+        PasswordLength: 32
+        ExcludeCharacters: '"@/\\'
+
+  AuroraClusterParameterGroup:
+    Type: AWS::RDS::DBClusterParameterGroup
+    Properties:
+      Family: aurora-postgresql16
+      Description: fleet-analyzer Aurora cluster parameters
+      Parameters:
+        # RDS Proxy pools Lambda connections; Aurora itself needs very few direct connections.
+        max_connections: "100"
+
+  AuroraCluster:
+    Type: AWS::RDS::DBCluster
+    DependsOn: RDSServiceLinkedRole
+    Properties:
+      Engine: aurora-postgresql
+      EngineVersion: "16.13"
+      DatabaseName: fleetanalyzer
+      MasterUsername: !Sub "{{resolve:secretsmanager:${DBCredentialsSecret}:SecretString:username}}"
+      MasterUserPassword: !Sub "{{resolve:secretsmanager:${DBCredentialsSecret}:SecretString:password}}"
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VpcSecurityGroupIds:
+        - !GetAtt DBSecurityGroup.GroupId
+      DBClusterParameterGroupName: !Ref AuroraClusterParameterGroup
+      ServerlessV2ScalingConfiguration:
+        MinCapacity: 1
+        MaxCapacity: 64
+      StorageEncrypted: true
+      # Required for deploy-lambda.sh to initialize schema.sql via the Data API.
+      EnableHttpEndpoint: true
+      DeletionProtection: false
+
+  AuroraInstance:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceClass: db.serverless
+      Engine: aurora-postgresql
+      DBClusterIdentifier: !Ref AuroraCluster
+      PubliclyAccessible: false
+
+  # RDS Proxy pools connections from ephemeral Lambda instances so Aurora
+  # never sees more open connections than it can handle.
+  RDSProxyRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: rds.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: read-db-secret
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                  - secretsmanager:DescribeSecret
+                Resource: !Ref DBCredentialsSecret
+
+  RDSProxy:
+    Type: AWS::RDS::DBProxy
+    Properties:
+      DBProxyName: fleet-analyzer-proxy
+      EngineFamily: POSTGRESQL
+      RoleArn: !GetAtt RDSProxyRole.Arn
+      Auth:
+        - AuthScheme: SECRETS
+          SecretArn: !Ref DBCredentialsSecret
+          IAMAuth: DISABLED
+      VpcSubnetIds:
+        - !Ref PrivateSubnetA
+        - !Ref PrivateSubnetB
+      VpcSecurityGroupIds:
+        - !GetAtt DBSecurityGroup.GroupId
+      RequireTLS: true
+
+  RDSProxyTargetGroup:
+    Type: AWS::RDS::DBProxyTargetGroup
+    Properties:
+      DBProxyName: !Ref RDSProxy
+      TargetGroupName: default
+      DBClusterIdentifiers:
+        - !Ref AuroraCluster
+    DependsOn: AuroraInstance
+
+  # ── Lambda Execution Role ──
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: fleet-analyzer-lambda-role
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+        # Required for Lambda functions placed inside a VPC — grants ec2:CreateNetworkInterface
+        # and friends so Lambda can attach ENIs to the private subnets.
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaVPCAccessExecutionRole
+      Policies:
+        - PolicyName: fleet-analyzer-s3-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                Resource:
+                  - !Sub "arn:aws:s3:::${S3BucketName}"
+                  - !Sub "arn:aws:s3:::${S3BucketName}/*"
+        - PolicyName: fleet-analyzer-dynamodb-legacy
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:UpdateItem
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt ResultsTable.Arn
+        - PolicyName: fleet-analyzer-secrets
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - secretsmanager:GetSecretValue
+                Resource:
+                  - !Ref TemporalApiKeySecretArn
+                  - !Ref DBCredentialsSecret
+
+  # ── Temporal Invoke Role (cross-account trust) ──
+  # Temporal Cloud invokes Lambda from one of 5 region-specific roles, not
+  # from a single root account. See saas-control-plane/config/iam-role-for-
+  # temporal-lambda-invoke.yaml for the canonical list.
+  TemporalInvokeRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: fleet-analyzer-temporal-invoke
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              AWS:
+                - "arn:aws:iam::902542641901:role/wci-lambda-invoke"
+                - "arn:aws:iam::160190466495:role/wci-lambda-invoke"
+                - "arn:aws:iam::819232936619:role/wci-lambda-invoke"
+                - "arn:aws:iam::829909441867:role/wci-lambda-invoke"
+                - "arn:aws:iam::354116250941:role/wci-lambda-invoke"
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                sts:ExternalId: !Ref TemporalExternalId
+      Policies:
+        - PolicyName: invoke-lambda
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - lambda:InvokeFunction
+                  - lambda:GetFunction
+                Resource: !GetAtt AnalyzerFunction.Arn
+
+  # ── Lambda Function ──
+  AnalyzerFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: fleet-analyzer
+      Runtime: provided.al2023
+      Architectures:
+        - arm64
+      Handler: bootstrap
+      Code:
+        S3Bucket: !Ref S3BucketName
+        S3Key: lambda/fleet-analyzer.zip
+      MemorySize: 3008
+      Timeout: 900
+      Role: !GetAtt LambdaExecutionRole.Arn
+      VpcConfig:
+        SecurityGroupIds:
+          - !Ref LambdaSecurityGroup
+        SubnetIds:
+          - !Ref PrivateSubnetA
+          - !Ref PrivateSubnetB
+      Environment:
+        Variables:
+          S3_BUCKET: !Ref S3BucketName
+          S3_PREFIX: "temporal-workflow-history/"
+          DYNAMODB_TABLE: !Ref ResultsTable
+          PG_HOST: !GetAtt RDSProxy.Endpoint
+          PG_DB: fleetanalyzer
+          PG_SECRET_ARN: !Ref DBCredentialsSecret
+          TEMPORAL_API_KEY_SECRET_ARN: !Ref TemporalApiKeySecretArn
+
+  # ── CloudWatch Log Group ──
+  AnalyzerLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AnalyzerFunction}"
+      RetentionInDays: 14
+
+Outputs:
+  FunctionArn:
+    Value: !GetAtt AnalyzerFunction.Arn
+  InvokeRoleArn:
+    Value: !GetAtt TemporalInvokeRole.Arn
+    Description: Provide this ARN to Temporal Cloud namespace settings.
+  LegacyDynamoDBTable:
+    Value: !Ref ResultsTable
+  AuroraClusterArn:
+    Value: !Sub "arn:aws:rds:${AWS::Region}:${AWS::AccountId}:cluster:${AuroraCluster}"
+    Description: Cluster ARN used by deploy-lambda.sh to run schema.sql via the RDS Data API.
+  DBProxyEndpoint:
+    Value: !GetAtt RDSProxy.Endpoint
+    Description: RDS Proxy endpoint — use as PG_HOST or in psql DSN for direct queries.
+  DBName:
+    Value: fleetanalyzer
+  DBCredentialsSecretArn:
+    Value: !Ref DBCredentialsSecret
+    Description: Secrets Manager ARN holding DB username/password.

@@ -7,6 +7,11 @@
 *.dll
 *.so
 *.dylib
+bootstrap
+*.zip
+temporal.toml
+notes.md
+
 
 # Test binary, built with `go test -c`
 *.test
